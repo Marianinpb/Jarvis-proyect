@@ -11,6 +11,7 @@ from fastapi.responses import StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from openai import AsyncOpenAI
 
+from celab_bot.command_kb import CommandKnowledgeDB, normalize_command
 from celab_bot.config import CelabConfig, load_config
 from celab_bot.core import (
     AgentEngine,
@@ -27,6 +28,7 @@ from celab_bot.planner import (
     summarize_step_outcome,
 )
 from celab_bot.security import requires_user_confirmation, format_confirmation_request
+from celab_bot.telemetry import TelemetryStore
 from celab_bot.users import get_linux_user, is_admin_user
 
 try:
@@ -249,6 +251,70 @@ def create_app(config: Optional[CelabConfig] = None) -> FastAPI:
         tool_router=tool_router,
         context_router=context_router,
     )
+    command_kb = CommandKnowledgeDB(config.shared_dir)
+    telemetry_store = TelemetryStore(config.shared_dir)
+    last_failed_commands: Dict[str, Dict[str, Any]] = {}
+
+    def _record_terminal_outcome(linux_user: str, cmd: str, tool_res: Any) -> None:
+        if not cmd or not isinstance(tool_res, dict):
+            return
+        if "returncode" in tool_res:
+            rc = int(tool_res.get("returncode", 0))
+            stderr = tool_res.get("stderr", "") or ""
+            stdout = tool_res.get("stdout", "") or ""
+        elif "error" in tool_res:
+            rc = -1
+            stderr = str(tool_res.get("error", ""))
+            stdout = ""
+        else:
+            return
+
+        sig = command_kb.record_execution(linux_user, cmd, rc, stderr=stderr, stdout=stdout)
+        if rc != 0:
+            last_failed_commands[linux_user] = {
+                "command": cmd,
+                "error_signature": sig,
+                "timestamp": time.time(),
+            }
+        else:
+            prev = last_failed_commands.get(linux_user)
+            if (
+                prev
+                and (time.time() - float(prev.get("timestamp", 0))) < 900
+                and normalize_command(prev.get("command", "")) != normalize_command(cmd)
+            ):
+                if command_kb.record_fix(prev["command"], prev["error_signature"], cmd):
+                    print(f"🛠️ [COMMAND KB] Solución verificada aprendida: '{prev['command']}' -> '{cmd}'")
+                last_failed_commands.pop(linux_user, None)
+
+    def _intercept_terminal_command(cmd: str, warned_commands: set) -> Optional[Dict[str, Any]]:
+        norm = normalize_command(cmd)
+        if not norm or norm in warned_commands:
+            return None
+        kb_check = command_kb.check_command(cmd)
+        status = kb_check.get("status")
+        if status == "has_fix":
+            warned_commands.add(norm)
+            return {
+                "kb_intercept": "has_fix",
+                "error": (
+                    f"Command previously failed in lab KB with error: {kb_check['error_signature']}. "
+                    f"A verified working command exists (succeeded {kb_check['success_count']}x)."
+                ),
+                "verified_working_command": kb_check["working_command"],
+                "hint": f"Use the verified working command instead: {kb_check['working_command']}",
+            }
+        if status == "known_failure":
+            warned_commands.add(norm)
+            return {
+                "kb_intercept": "known_failure",
+                "error": (
+                    f"This exact command failed {kb_check['fail_count']} time(s) recently with error: "
+                    f"{kb_check['error_signature']}."
+                ),
+                "hint": "Adjust flags/paths or inspect the issue before retrying this exact command.",
+            }
+        return None
 
     @app.get("/health")
     async def health():
@@ -259,6 +325,7 @@ def create_app(config: Optional[CelabConfig] = None) -> FastAPI:
             "ctx_size": config.llm_ctx_size,
             "max_tokens": config.llm_max_tokens,
             "laya_loaded": tool_router is not None and context_router is not None,
+            "command_kb": command_kb.get_stats(),
         }
 
     @app.get("/v1/models")
@@ -409,6 +476,33 @@ def create_app(config: Optional[CelabConfig] = None) -> FastAPI:
         is_admin = is_admin_user(linux_user)
         memory_store = UserMemoryStore(linux_user)
 
+        t_turn_start = time.perf_counter()
+        turn_metrics: Dict[str, Any] = {
+            "timestamp": time.time(),
+            "linux_user": linux_user,
+            "mode": "direct",
+            "query_preview": current_query[:160],
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+            "usage_exact": 1,
+            "llm_calls": 0,
+            "peak_prompt_tokens": 0,
+            "tools_injected_count": 0,
+            "tools_called_count": 0,
+            "laya_tool_ms": 0.0,
+            "laya_ctx_ms": 0.0,
+            "planner_ms": 0.0,
+            "llm_ms": 0.0,
+            "total_ms": 0.0,
+            "history_msgs_before": len(messages),
+            "history_msgs_after": 0,
+            "memory_chars_injected": 0,
+            "plan_steps_count": 0,
+            "command_kb_hits": 0,
+            "status": "ok",
+        }
+
         # Gestión del ciclo de confirmación persistente en SQLite
         pending = memory_store.get_pending_confirmation(ttl_seconds=900)
         action_executed_info = None
@@ -426,6 +520,9 @@ def create_app(config: Optional[CelabConfig] = None) -> FastAPI:
                     linux_user,
                     is_admin,
                 )
+                if pending["tool_name"] == "run_terminal_command":
+                    _record_terminal_outcome(linux_user, (pending["args"] or {}).get("command", ""), tool_res)
+                turn_metrics["tools_called_count"] += 1
                 resumed_plan_state = pending.get("plan_state")
                 action_executed_info = {
                     "tool_name": pending["tool_name"],
@@ -447,6 +544,7 @@ def create_app(config: Optional[CelabConfig] = None) -> FastAPI:
 
         # Recuperar recuerdos persistentes relevantes de SQLite para inyectar al System Prompt
         memory_context = await engine.abuild_memory_context(current_query, memory_store)
+        turn_metrics["memory_chars_injected"] = len(memory_context or "")
 
         # Único System Prompt al inicio (regla estricta de plantilla Jinja en Bonsai-27b)
         system_content = (
@@ -524,7 +622,10 @@ def create_app(config: Optional[CelabConfig] = None) -> FastAPI:
         if action_executed_info or action_denied_info:
             filtered_msgs = prepared_messages
         else:
+            t_laya_ctx = time.perf_counter()
             filtered_msgs = await engine.aget_filtered_messages(prepared_messages, current_query, memory_store)
+            turn_metrics["laya_ctx_ms"] += (time.perf_counter() - t_laya_ctx) * 1000.0
+        turn_metrics["history_msgs_after"] = len(filtered_msgs)
 
         # Limpiar claves internas (_content_en) antes de mandar al LLM
         def sanitize_for_llm(msgs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -547,6 +648,9 @@ def create_app(config: Optional[CelabConfig] = None) -> FastAPI:
             aborted_loop = False
             finish_reason = None
             tool_calls_acc: Dict[int, Dict[str, Any]] = {}
+            usage_prompt_tokens = 0
+            usage_completion_tokens = 0
+            saw_exact_usage = False
 
             budgeted_messages, effective_max_tokens = _fit_context_budget(
                 conv_msgs,
@@ -560,19 +664,44 @@ def create_app(config: Optional[CelabConfig] = None) -> FastAPI:
                 "max_tokens": effective_max_tokens,
                 "temperature": config.llm_temperature,
                 "stream": True,
+                "stream_options": {"include_usage": True},
                 "extra_body": {"repeat_penalty": config.llm_repeat_penalty},
             }
             if tools:
                 llm_kwargs["tools"] = tools
                 llm_kwargs["tool_choice"] = "auto"
 
+            turn_metrics["llm_calls"] += 1
+            if tools:
+                turn_metrics["tools_injected_count"] = max(
+                    int(turn_metrics["tools_injected_count"]), len(tools)
+                )
+            t_llm_call = time.perf_counter()
+
             try:
-                llm_stream = await llm_client.chat.completions.create(**llm_kwargs)
+                try:
+                    llm_stream = await llm_client.chat.completions.create(**llm_kwargs)
+                except Exception as first_err:
+                    if "stream_options" in str(first_err).lower():
+                        llm_kwargs.pop("stream_options", None)
+                        llm_stream = await llm_client.chat.completions.create(**llm_kwargs)
+                    else:
+                        raise
+
                 async for chunk in llm_stream:
                     if await request.is_disconnected():
                         await llm_stream.close()
                         yield ("disconnected", None)
                         return
+
+                    chunk_usage = getattr(chunk, "usage", None)
+                    if chunk_usage is not None:
+                        p_tok = getattr(chunk_usage, "prompt_tokens", None)
+                        c_tok = getattr(chunk_usage, "completion_tokens", None)
+                        if p_tok is not None or c_tok is not None:
+                            usage_prompt_tokens = int(p_tok or 0)
+                            usage_completion_tokens = int(c_tok or 0)
+                            saw_exact_usage = True
 
                     if not chunk.choices:
                         continue
@@ -620,8 +749,25 @@ def create_app(config: Optional[CelabConfig] = None) -> FastAPI:
                                 yield ("sse", sse_chunk(content_buf))
 
             except Exception as err:
+                turn_metrics["llm_ms"] += (time.perf_counter() - t_llm_call) * 1000.0
                 yield ("error", str(err))
                 return
+
+            turn_metrics["llm_ms"] += (time.perf_counter() - t_llm_call) * 1000.0
+            if not saw_exact_usage:
+                turn_metrics["usage_exact"] = 0
+                usage_prompt_tokens = _estimate_messages_tokens(budgeted_messages)
+                raw_tool_chars = sum(
+                    len(v.get("name", "")) + len(v.get("arguments", ""))
+                    for v in tool_calls_acc.values()
+                )
+                usage_completion_tokens = max(1, (len(content_buf) + raw_tool_chars) // 3)
+
+            turn_metrics["prompt_tokens"] += usage_prompt_tokens
+            turn_metrics["completion_tokens"] += usage_completion_tokens
+            turn_metrics["peak_prompt_tokens"] = max(
+                int(turn_metrics["peak_prompt_tokens"]), usage_prompt_tokens
+            )
 
             normalized_calls: List[Dict[str, Any]] = []
             for idx in sorted(tool_calls_acc.keys()):
@@ -687,7 +833,9 @@ def create_app(config: Optional[CelabConfig] = None) -> FastAPI:
             core_tools: List[Dict[str, Any]],
             discovered_tools: List[Dict[str, Any]],
         ) -> Tuple[List[Dict[str, Any]], Dict[str, Any], List[str]]:
+            t_laya_tool = time.perf_counter()
             found_t, found_r = await engine.asearch_tools(query, linux_user, memory_store)
+            turn_metrics["laya_tool_ms"] += (time.perf_counter() - t_laya_tool) * 1000.0
             existing_names = {t["function"]["name"] for t in core_tools + discovered_tools}
             for ft in found_t:
                 t_name = ft["function"]["name"]
@@ -701,11 +849,24 @@ def create_app(config: Optional[CelabConfig] = None) -> FastAPI:
             return list(core_tools) + discovered_tools, found_r, sigs
 
         async def response_generator() -> AsyncGenerator[str, None]:
+            try:
+                async for out_chunk in _run_agent_stream():
+                    yield out_chunk
+            finally:
+                turn_metrics["total_ms"] = (time.perf_counter() - t_turn_start) * 1000.0
+                turn_metrics["total_tokens"] = (
+                    int(turn_metrics["prompt_tokens"]) + int(turn_metrics["completion_tokens"])
+                )
+                telemetry_store.record_turn(turn_metrics)
+
+        async def _run_agent_stream() -> AsyncGenerator[str, None]:
             core_tools = engine.tools_registry.get_core_tools(include_terminal=False)
             active_plan_state: Optional[Dict[str, Any]] = None
             step_recovery_note = ""
+            warned_commands: set = set()
 
             if action_executed_info:
+                turn_metrics["mode"] = "plan_resume" if isinstance(resumed_plan_state, dict) else "confirm_resume"
                 t_name = action_executed_info["tool_name"]
                 t_desc = action_executed_info["description"]
                 t_res = action_executed_info["result"]
@@ -719,6 +880,7 @@ def create_app(config: Optional[CelabConfig] = None) -> FastAPI:
                 )
                 if isinstance(resumed_plan_state, dict):
                     active_plan_state = resumed_plan_state
+                    turn_metrics["plan_steps_count"] = len(active_plan_state.get("steps", []))
                     s_idx = int(active_plan_state.get("current_step_idx", 0))
                     steps = active_plan_state.get("steps", [])
                     if 0 <= s_idx < len(steps):
@@ -746,9 +908,11 @@ def create_app(config: Optional[CelabConfig] = None) -> FastAPI:
                                 f"Diagnostica o corrige este paso antes de continuar."
                             )
             elif action_denied_info:
+                turn_metrics["mode"] = "confirm_denied"
                 t_desc = action_denied_info["description"]
                 yield sse_chunk(f"\n> 🚫 **Acción cancelada:** No se ejecutó {t_desc}.\n\n")
             elif config.enable_planner and not should_skip_planner(current_query):
+                t_planner = time.perf_counter()
                 plan_result = await agenerate_plan(
                     llm_client,
                     config,
@@ -756,6 +920,7 @@ def create_app(config: Optional[CelabConfig] = None) -> FastAPI:
                     cleaned_messages,
                     memory_context,
                 )
+                turn_metrics["planner_ms"] += (time.perf_counter() - t_planner) * 1000.0
                 if plan_result.get("mode") == "plan" and len(plan_result.get("steps", [])) >= 2:
                     active_plan_state = {
                         "original_quest": current_query,
@@ -763,6 +928,8 @@ def create_app(config: Optional[CelabConfig] = None) -> FastAPI:
                         "current_step_idx": 0,
                         "completed_steps": [],
                     }
+                    turn_metrics["mode"] = "plan"
+                    turn_metrics["plan_steps_count"] = len(plan_result["steps"])
                     yield sse_chunk(format_plan_markdown(active_plan_state))
 
             # ─────────────────────────────────────────────────────────────────
@@ -867,30 +1034,43 @@ def create_app(config: Optional[CelabConfig] = None) -> FastAPI:
                                     "message": guidance,
                                 }
                             else:
-                                req_confirm, desc = requires_user_confirmation(fn_name, args)
-                                if req_confirm and config.require_confirmation:
-                                    memory_store.set_pending_confirmation(
-                                        tool_name=fn_name,
-                                        args=args,
-                                        description=desc,
-                                        quest=f"Paso {s_idx + 1}/{total_steps}: {step_goal}",
-                                        plan_state=active_plan_state,
-                                    )
-                                    confirm_text = format_confirmation_request(
-                                        tc_id,
-                                        fn_name,
-                                        desc,
-                                        f"Paso {s_idx + 1}/{total_steps}: {step_goal}",
-                                    )
-                                    yield sse_chunk(f"⏳ <i>Esperando autorización del usuario...</i>\n</details>\n\n{confirm_text}\n\n")
-                                    yield sse_chunk("", finish_reason="stop")
-                                    yield "data: [DONE]\n\n"
-                                    return
-
-                                tool_res = await asyncio.to_thread(
-                                    engine.execute_tool, fn_name, args, linux_user, is_admin
+                                turn_metrics["tools_called_count"] += 1
+                                kb_warning = (
+                                    _intercept_terminal_command(args.get("command", ""), warned_commands)
+                                    if fn_name == "run_terminal_command"
+                                    else None
                                 )
-                                step_tool_results.append({"tool": fn_name, "result": tool_res})
+                                if kb_warning is not None:
+                                    turn_metrics["command_kb_hits"] += 1
+                                    tool_res = kb_warning
+                                else:
+                                    req_confirm, desc = requires_user_confirmation(fn_name, args)
+                                    if req_confirm and config.require_confirmation:
+                                        turn_metrics["status"] = "awaiting_confirmation"
+                                        memory_store.set_pending_confirmation(
+                                            tool_name=fn_name,
+                                            args=args,
+                                            description=desc,
+                                            quest=f"Paso {s_idx + 1}/{total_steps}: {step_goal}",
+                                            plan_state=active_plan_state,
+                                        )
+                                        confirm_text = format_confirmation_request(
+                                            tc_id,
+                                            fn_name,
+                                            desc,
+                                            f"Paso {s_idx + 1}/{total_steps}: {step_goal}",
+                                        )
+                                        yield sse_chunk(f"⏳ <i>Esperando autorización del usuario...</i>\n</details>\n\n{confirm_text}\n\n")
+                                        yield sse_chunk("", finish_reason="stop")
+                                        yield "data: [DONE]\n\n"
+                                        return
+
+                                    tool_res = await asyncio.to_thread(
+                                        engine.execute_tool, fn_name, args, linux_user, is_admin
+                                    )
+                                    if fn_name == "run_terminal_command":
+                                        _record_terminal_outcome(linux_user, args.get("command", ""), tool_res)
+                                    step_tool_results.append({"tool": fn_name, "result": tool_res})
 
                             res_str = json.dumps(tool_res, ensure_ascii=False, indent=2)
                             preview = (res_str[:400] + "...") if len(res_str) > 400 else res_str
@@ -1054,23 +1234,36 @@ def create_app(config: Optional[CelabConfig] = None) -> FastAPI:
                             "message": guidance,
                         }
                     else:
-                        req_confirm, desc = requires_user_confirmation(fn_name, args)
-                        if req_confirm and config.require_confirmation:
-                            memory_store.set_pending_confirmation(
-                                tool_name=fn_name,
-                                args=args,
-                                description=desc,
-                                quest=current_query,
-                            )
-                            confirm_text = format_confirmation_request(tc_id, fn_name, desc, current_query)
-                            yield sse_chunk(f"⏳ <i>Esperando autorización del usuario...</i>\n</details>\n\n{confirm_text}\n\n")
-                            yield sse_chunk("", finish_reason="stop")
-                            yield "data: [DONE]\n\n"
-                            return
-
-                        tool_res = await asyncio.to_thread(
-                            engine.execute_tool, fn_name, args, linux_user, is_admin
+                        turn_metrics["tools_called_count"] += 1
+                        kb_warning = (
+                            _intercept_terminal_command(args.get("command", ""), warned_commands)
+                            if fn_name == "run_terminal_command"
+                            else None
                         )
+                        if kb_warning is not None:
+                            turn_metrics["command_kb_hits"] += 1
+                            tool_res = kb_warning
+                        else:
+                            req_confirm, desc = requires_user_confirmation(fn_name, args)
+                            if req_confirm and config.require_confirmation:
+                                turn_metrics["status"] = "awaiting_confirmation"
+                                memory_store.set_pending_confirmation(
+                                    tool_name=fn_name,
+                                    args=args,
+                                    description=desc,
+                                    quest=current_query,
+                                )
+                                confirm_text = format_confirmation_request(tc_id, fn_name, desc, current_query)
+                                yield sse_chunk(f"⏳ <i>Esperando autorización del usuario...</i>\n</details>\n\n{confirm_text}\n\n")
+                                yield sse_chunk("", finish_reason="stop")
+                                yield "data: [DONE]\n\n"
+                                return
+
+                            tool_res = await asyncio.to_thread(
+                                engine.execute_tool, fn_name, args, linux_user, is_admin
+                            )
+                            if fn_name == "run_terminal_command":
+                                _record_terminal_outcome(linux_user, args.get("command", ""), tool_res)
 
                     res_str = json.dumps(tool_res, ensure_ascii=False, indent=2)
                     preview = (res_str[:400] + "...") if len(res_str) > 400 else res_str

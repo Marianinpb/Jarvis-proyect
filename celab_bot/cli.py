@@ -9,8 +9,10 @@ import subprocess
 import sys
 from pathlib import Path
 
+from celab_bot.command_kb import CommandKnowledgeDB
 from celab_bot.config import load_config
 from celab_bot.memory import UserMemoryStore
+from celab_bot.telemetry import TelemetryStore
 from celab_bot.users import is_admin_user, link_user, load_users, unlink_user
 
 
@@ -77,6 +79,79 @@ def cmd_memory(args):
             rel = f"{m['is_relevant_score']:.2f}" if m["is_relevant_score"] is not None else "-"
             st = f"{m['should_store_score']:.2f}" if m["should_store_score"] is not None else "-"
             print(f"  #{m['id']} [{m['category'] or 'n/a'} | rel={rel} store={st}] {m['content'][:120]}")
+
+
+def cmd_fixes(args):
+    cfg = load_config()
+    kb = CommandKnowledgeDB(cfg.shared_dir)
+    if args.delete_id is not None:
+        ok = kb.delete_fix(args.delete_id)
+        if ok:
+            print(f"✅ Solución #{args.delete_id} eliminada de command_kb.db.")
+        else:
+            print(f"❌ No se encontró la solución #{args.delete_id}.")
+        return
+
+    stats = kb.get_stats()
+    print(f"🛠️ Base de Conocimiento de Comandos (Compartida): {stats['db_path']}")
+    print(
+        f"   FTS5: {'ON' if stats['fts_enabled'] else 'OFF'} | "
+        f"Ejecuciones: {stats['total_executions']} | "
+        f"Fallos: {stats['total_failures']} | "
+        f"Soluciones aprendidas: {stats['total_fixes']}"
+    )
+
+    fixes = kb.list_fixes(limit=args.limit)
+    if fixes:
+        print("\n✅ Pares verificados (comando fallido -> solución):")
+        for fx in fixes:
+            print(f"  #{fx['id']} (x{fx['success_count']}) FAIL: {fx['failed_command_example']}")
+            print(f"     ERR: {fx['error_signature']}")
+            print(f"     FIX: {fx['working_command']}")
+    else:
+        print("\nℹ️ Aún no hay soluciones registradas automáticamente.")
+
+    if args.recent > 0:
+        recent = kb.list_recent_executions(limit=args.recent)
+        print(f"\n🕒 Últimas {len(recent)} ejecuciones de terminal:")
+        for ex in recent:
+            tag = "OK" if ex["returncode"] == 0 else f"ERR({ex['returncode']})"
+            err = f" | {ex['error_signature']}" if ex["error_signature"] else ""
+            print(f"  #{ex['id']} [{tag}] ({ex['linux_user']}) {ex['command_norm']}{err}")
+
+
+def cmd_stats(args):
+    cfg = load_config()
+    tel = TelemetryStore(cfg.shared_dir)
+
+    if args.csv:
+        count = tel.export_csv(Path(args.csv), linux_user=args.user)
+        print(f"📁 Exportadas {count} filas de telemetría a: {args.csv}")
+        return
+
+    summary = tel.get_summary(linux_user=args.user)
+    scope = args.user or "todos los usuarios"
+    print(f"📊 Telemetría CELab Bot ({scope}) — {summary['db_path']}")
+    print(
+        f"   Turnos: {summary['total_turns']} | Modos: {summary['modes']}\n"
+        f"   Tokens Prompt (Total / Promedio / Pico): {summary['total_prompt_tokens']} / {summary['avg_prompt_tokens']} / {summary['peak_prompt_tokens']}\n"
+        f"   Tokens Respuesta (Total / Promedio): {summary['total_completion_tokens']} / {summary['avg_completion_tokens']}\n"
+        f"   Latencia promedio -> Total: {summary['avg_total_ms']} ms | LLM: {summary['avg_llm_ms']} ms | Laya: {summary['avg_laya_ms']} ms\n"
+        f"   Compresión promedio historial Laya: {summary['context_compression_ratio'] * 100:.1f}% | Aciertos Command KB: {summary['total_kb_hits']}"
+    )
+
+    recent = tel.get_recent(linux_user=args.user, limit=args.limit)
+    if recent:
+        print(f"\n🕒 Últimos {len(recent)} turnos:")
+        for r in recent:
+            exact_flag = "exact" if r["usage_exact"] else "est"
+            print(
+                f"  #{r['id']} [{r['mode']}/{r['status']}] user={r['linux_user']} | "
+                f"in={r['prompt_tokens']} out={r['completion_tokens']} ({exact_flag}) | "
+                f"tools={r['tools_injected_count']}/{r['tools_called_count']} | "
+                f"laya={r['laya_tool_ms'] + r['laya_ctx_ms']:.0f}ms total={r['total_ms']:.0f}ms | "
+                f"{r['query_preview'][:50]}"
+            )
 
 
 def cmd_status(args):
@@ -156,6 +231,20 @@ def main():
     p_mem.add_argument("--all", dest="show_all", action="store_true", help="Mostrar todos los recuerdos guardados")
     p_mem.add_argument("--recent", type=int, default=0, help="Mostrar los últimos N mensajes clasificados por Laya")
     p_mem.set_defaults(func=cmd_memory)
+
+    # Command KB Inspector
+    p_fixes = subparsers.add_parser("fixes", help="Inspeccionar soluciones y fallos aprendidos en command_kb.db")
+    p_fixes.add_argument("--limit", type=int, default=25, help="Máximo de soluciones a mostrar")
+    p_fixes.add_argument("--recent", type=int, default=0, help="Mostrar las últimas N ejecuciones registradas")
+    p_fixes.add_argument("--delete", dest="delete_id", type=int, default=None, help="Eliminar una solución por ID")
+    p_fixes.set_defaults(func=cmd_fixes)
+
+    # Telemetry Inspector
+    p_stats = subparsers.add_parser("stats", help="Ver métricas de tokens/latencia o exportar CSV para reporte")
+    p_stats.add_argument("--user", default=None, help="Filtrar por usuario Linux")
+    p_stats.add_argument("--limit", type=int, default=15, help="Últimos N turnos a mostrar")
+    p_stats.add_argument("--csv", default=None, help="Ruta de salida para exportar telemetría a CSV")
+    p_stats.set_defaults(func=cmd_stats)
 
     # Systemctl wrappers
     p_status = subparsers.add_parser("status", help="Ver estado del servicio systemd")
